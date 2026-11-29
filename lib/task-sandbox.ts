@@ -24,6 +24,61 @@ export type TaskSandboxMeta = {
   defaultTemplate: SandboxTemplateMode
 }
 
+const PYTHON_TASK_PATTERNS: RegExp[] = [
+  /\bpython\b/i,
+  /\.py\b/i,
+  /\bpip\b/i,
+  /\bpoetry\b/i,
+  /\bconda\b/i,
+  /\bfastapi\b/i,
+  /\bflask\b/i,
+  /\bdjango\b/i,
+  /\bpytest\b/i,
+  /\bpandas\b/i,
+  /\bnumpy\b/i,
+  /\bscipy\b/i,
+  /\bpytorch\b/i,
+  /\btensorflow\b/i,
+  /\bjupyter\b/i,
+  /\buvicorn\b/i,
+  /\brequirements\.txt\b/i,
+  /\bpyproject\.toml\b/i,
+]
+
+export function isPythonRelatedTask(
+  task: { title: string; description?: string },
+  files?: SandboxFiles
+): boolean {
+  const parts = [task.title, task.description || ""]
+  if (files) {
+    for (const [path, content] of Object.entries(files)) {
+      parts.push(path)
+      if (path.endsWith(".py") || path === "requirements.txt" || path === "pyproject.toml") {
+        return true
+      }
+      if (content && !path.endsWith(".md")) {
+        parts.push(content.slice(0, 600))
+      }
+    }
+  }
+  const haystack = parts.join("\n")
+  return PYTHON_TASK_PATTERNS.some((pattern) => pattern.test(haystack))
+}
+
+export function getLanguageLabelForFile(filePath: string): string {
+  const lower = filePath.toLowerCase()
+  if (lower.endsWith(".tsx")) return "TypeScript JSX"
+  if (lower.endsWith(".ts")) return "TypeScript"
+  if (lower.endsWith(".jsx")) return "JavaScript JSX"
+  if (lower.endsWith(".js") || lower.endsWith(".mjs")) return "JavaScript"
+  if (lower.endsWith(".css")) return "CSS"
+  if (lower.endsWith(".html")) return "HTML"
+  if (lower.endsWith(".json")) return "JSON"
+  if (lower.endsWith(".md")) return "Markdown"
+  if (lower.endsWith(".py")) return "Python"
+  return "Plain Text"
+}
+
 const VALID_TASK_TYPES = new Set<TaskType>([
   "frontend",
   "backend",
@@ -556,31 +611,48 @@ body {
   </head>
   <body>
     <div id="root"></div>
+    <script type="module" src="/src/main.jsx"></script>
   </body>
 </html>
+`
+
+    const viteConfigJs = `import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
+
+export default defineConfig({
+  plugins: [react()],
+});
 `
 
     const packageJson = JSON.stringify(
       {
         name: `cohort-${task.id}`,
+        private: true,
         version: "1.0.0",
+        type: "module",
         description: task.title,
-        main: "src/index.js",
+        main: "src/main.jsx",
         dependencies: {
           react: "^18.3.1",
           "react-dom": "^18.3.1",
         },
+        devDependencies: {
+          "@vitejs/plugin-react": "^4.3.1",
+          vite: "^5.4.8",
+        },
         scripts: {
-          start: "react-scripts start",
+          dev: "vite",
+          build: "vite build",
+          preview: "vite preview",
         },
       },
       null,
       2
     )
 
-    const indexJs = `import React from "react";
+    const mainJsx = `import React from "react";
 import { createRoot } from "react-dom/client";
-import App from "./App";
+import App from "./App.jsx";
 
 createRoot(document.getElementById("root")).render(<App />);
 `
@@ -590,8 +662,9 @@ createRoot(document.getElementById("root")).render(<App />);
       files: {
         "src/App.jsx": appCode,
         "src/styles.css": cssCode,
-        "src/index.js": indexJs,
+        "src/main.jsx": mainJsx,
         "index.html": indexHtml,
+        "vite.config.js": viteConfigJs,
         "package.json": packageJson,
         "TASK_BRIEF.md": briefMd,
       },
@@ -1095,6 +1168,11 @@ export function compilePreviewSrcDoc(
 })();
 `
 
+    const cleanedBaseHtml = baseHtml.replace(
+      /<script[^>]*type=["']module["'][^>]*src=["'][^"']*\/src\/(?:main|index)\.jsx?["'][^>]*>\s*<\/script>/gi,
+      ""
+    )
+
     const headInjection = `<style>${cssSource}</style>`
     const bodyInjection = [
       `<script src="${REACT_CDN_SCRIPT}"></script>`,
@@ -1102,7 +1180,7 @@ export function compilePreviewSrcDoc(
       `<script>${sanitizeClosingScript(runnerScript)}</script>`,
     ].join("\n")
 
-    let html = baseHtml
+    let html = cleanedBaseHtml
     html = html.includes("</head>")
       ? html.replace("</head>", `${headInjection}</head>`)
       : `${headInjection}${html}`
@@ -1140,7 +1218,10 @@ window.addEventListener("error", function(e) {
   return { html, compileError: null }
 }
 
-export function buildCodeSandboxParameters(files: SandboxFiles): string {
+export function buildCodeSandboxParameters(
+  files: SandboxFiles,
+  templateMode?: SandboxTemplateMode
+): string {
   const normalized: Record<string, { content: string; isBinary: boolean }> = {}
 
   for (const [path, content] of Object.entries(files)) {
@@ -1150,11 +1231,41 @@ export function buildCodeSandboxParameters(files: SandboxFiles): string {
   if (!normalized["package.json"]) {
     normalized["package.json"] = {
       content: JSON.stringify(
-        {
-          name: "cohort-task-sandbox",
-          version: "1.0.0",
-          main: normalized["index.html"] ? "index.html" : "TASK_BRIEF.md",
-        },
+        templateMode === "react"
+          ? {
+              name: "cohort-task-sandbox",
+              private: true,
+              version: "1.0.0",
+              type: "module",
+              main: "src/main.jsx",
+              dependencies: {
+                react: "^18.3.1",
+                "react-dom": "^18.3.1",
+              },
+              devDependencies: {
+                "@vitejs/plugin-react": "^4.3.1",
+                vite: "^5.4.8",
+              },
+              scripts: {
+                dev: "vite",
+                build: "vite build",
+                preview: "vite preview",
+              },
+            }
+          : templateMode === "backend"
+            ? {
+                name: "cohort-task-sandbox",
+                version: "1.0.0",
+                main: "index.js",
+                scripts: {
+                  start: "node index.js",
+                },
+              }
+            : {
+                name: "cohort-task-sandbox",
+                version: "1.0.0",
+                main: normalized["index.html"] ? "index.html" : "TASK_BRIEF.md",
+              },
         null,
         2
       ),
@@ -1162,6 +1273,79 @@ export function buildCodeSandboxParameters(files: SandboxFiles): string {
     }
   }
 
+  if (!normalized["sandbox.config.json"]) {
+    const config =
+      templateMode === "react"
+        ? {
+            infiniteLoopProtection: true,
+            hardReloadOnChange: false,
+            view: "browser",
+            template: "node",
+            container: {
+              startScript: "dev",
+              node: "18",
+            },
+          }
+        : templateMode === "backend"
+          ? {
+              infiniteLoopProtection: true,
+              view: "terminal",
+              template: "node",
+              container: {
+                startScript: "start",
+                node: "18",
+              },
+            }
+          : {
+              infiniteLoopProtection: true,
+              view: "browser",
+              template: "static",
+            }
+    normalized["sandbox.config.json"] = {
+      content: JSON.stringify(config, null, 2),
+      isBinary: false,
+    }
+  }
+
   const compressed = compressToBase64(JSON.stringify({ files: normalized }))
   return compressed.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")
+}
+
+export type StackBlitzTemplate = "node" | "html" | "javascript"
+
+export function buildStackBlitzProject(
+  files: SandboxFiles,
+  templateMode: SandboxTemplateMode,
+  task: Pick<SandboxTaskInput, "id" | "title" | "description">,
+  roomTitle?: string
+): {
+  title: string
+  description: string
+  template: StackBlitzTemplate
+  files: SandboxFiles
+} {
+  const projectFiles: SandboxFiles = { ...files }
+  const template: StackBlitzTemplate =
+    templateMode === "react" || templateMode === "backend" ? "node" : "html"
+
+  if (!projectFiles["package.json"] && template === "node") {
+    projectFiles["package.json"] = JSON.stringify(
+      {
+        name: `cohort-${task.id}`,
+        version: "1.0.0",
+        main: "index.js",
+        scripts: { start: "node index.js" },
+      },
+      null,
+      2
+    )
+  }
+
+  return {
+    title: `${task.id.toUpperCase()}: ${task.title}`,
+    description:
+      task.description?.trim() || (roomTitle ? `Cohort task in ${roomTitle}` : task.title),
+    template,
+    files: projectFiles,
+  }
 }

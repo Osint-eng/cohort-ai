@@ -24,6 +24,7 @@ import {
 
 const ROOM_CODE_REGEX = /^[A-Z0-9]{8}$/
 const GITHUB_API_BASE = "https://api.github.com"
+const COMMIT_BATCH_SIZE = 10
 
 function makeId(prefix: string): string {
   return `${prefix}_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`
@@ -44,6 +45,20 @@ type GitTreeEntry = {
   size?: number
 }
 
+function isPermissionDeniedError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase()
+  return msg.includes("(403)") || msg.includes("permission_denied") || msg.includes("permission")
+}
+
+async function readGitHubErrorMessage(res: Response): Promise<string> {
+  try {
+    const json = (await res.json()) as { message?: unknown }
+    return typeof json.message === "string" ? json.message : ""
+  } catch {
+    return ""
+  }
+}
+
 export async function POST(req: NextRequest) {
   try {
     const user = await verifyFirebaseIdToken(req.headers.get("authorization"))
@@ -60,12 +75,13 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Invalid room code" }, { status: 400 })
     }
 
-    const parsedRepo = parseGitHubRepoUrl(typeof body.repoUrl === "string" ? body.repoUrl : "")
+    const rawRepoUrl = typeof body.repoUrl === "string" ? body.repoUrl.trim() : ""
+    const parsedRepo = parseGitHubRepoUrl(rawRepoUrl)
     if (!parsedRepo) {
       return NextResponse.json(
         {
           error:
-            "Enter a valid public HTTPS GitHub repository URL (for example, https://github.com/owner/repo).",
+            "Invalid GitHub repository URL. Enter a public HTTPS URL like https://github.com/Osint-eng/cohort-ai.",
         },
         { status: 400 }
       )
@@ -89,19 +105,52 @@ export async function POST(req: NextRequest) {
     if (!roomData) {
       return NextResponse.json({ error: "Room not found" }, { status: 404 })
     }
-    if (!memberData || (memberData.role !== "owner" && memberData.role !== "member")) {
+
+    const isOwnerByRoomDoc = roomData.ownerId === user.uid
+    const isApprovedMember =
+      Boolean(memberData) &&
+      (memberData?.role === "owner" || memberData?.role === "member")
+
+    if (memberData?.role === "pending") {
       return NextResponse.json(
-        { error: "Only approved room members can import files." },
+        {
+          error:
+            "Your join request is still pending owner approval. Only approved room members can import files.",
+        },
+        { status: 403 }
+      )
+    }
+    if (!isApprovedMember && !isOwnerByRoomDoc) {
+      return NextResponse.json(
+        {
+          error: memberData
+            ? "Only approved room members can import files."
+            : "You are not a member of this room. Join the room before importing files.",
+        },
         { status: 403 }
       )
     }
 
-    const existingFileDocs = await fsListCollection(`rooms/${roomCode}/files`, user.idToken)
+    let existingFileDocs: Array<{ docId: string; data: Record<string, unknown> }>
+    try {
+      existingFileDocs = await fsListCollection(`rooms/${roomCode}/files`, user.idToken)
+    } catch (err) {
+      if (isPermissionDeniedError(err)) {
+        return NextResponse.json(
+          {
+            error: `Permission denied when listing room files (rooms/${roomCode}/files). Confirm your membership is active and Firestore rules are deployed on the database.`,
+          },
+          { status: 403 }
+        )
+      }
+      throw err
+    }
+
     const existingByPath = new Map<string, string>()
     for (const d of existingFileDocs) {
       const existingPath = typeof d.data.path === "string" ? d.data.path : ""
       if (existingPath) {
-        existingByPath.set(existingPath.toLowerCase(), String(d.data.id || d.docId))
+        existingByPath.set(existingPath.toLowerCase(), d.docId)
       }
     }
 
@@ -109,19 +158,43 @@ export async function POST(req: NextRequest) {
       `${GITHUB_API_BASE}/repos/${encodeURIComponent(parsedRepo.owner)}/${encodeURIComponent(parsedRepo.repo)}`,
       { headers: githubHeaders(), cache: "no-store" }
     )
-    if (repoMetaRes.status === 404 || repoMetaRes.status === 401) {
+    if (repoMetaRes.status === 404) {
       return NextResponse.json(
         {
           error:
-            "Repository not found or is private. Only public HTTPS GitHub repositories are supported for import.",
+            "GitHub repository not found or is private. Check the URL (for example, https://github.com/Osint-eng/cohort-ai) and confirm the repository is public.",
         },
         { status: 404 }
       )
     }
-    if (repoMetaRes.status === 403 || repoMetaRes.status === 429) {
+    if (repoMetaRes.status === 401) {
       return NextResponse.json(
-        { error: "GitHub API rate limit exceeded or access denied. Please try again shortly." },
-        { status: 429 }
+        {
+          error:
+            "This GitHub repository is private or requires authentication. Only public HTTPS GitHub repositories are supported for import.",
+        },
+        { status: 403 }
+      )
+    }
+    if (repoMetaRes.status === 403 || repoMetaRes.status === 429) {
+      const rateRemaining = repoMetaRes.headers.get("x-ratelimit-remaining")
+      const ghMsg = await readGitHubErrorMessage(repoMetaRes)
+      if (
+        repoMetaRes.status === 429 ||
+        rateRemaining === "0" ||
+        /rate limit/i.test(ghMsg)
+      ) {
+        return NextResponse.json(
+          { error: "GitHub API rate limit exceeded for public requests. Please try again shortly." },
+          { status: 429 }
+        )
+      }
+      return NextResponse.json(
+        {
+          error:
+            "GitHub denied access to this repository. It may be private—only public HTTPS repositories are supported.",
+        },
+        { status: 403 }
       )
     }
     if (!repoMetaRes.ok) {
@@ -137,7 +210,10 @@ export async function POST(req: NextRequest) {
     }
     if (repoMeta.private) {
       return NextResponse.json(
-        { error: "Private repositories are not supported for Git import yet." },
+        {
+          error:
+            "Private repositories are not supported for Git import yet. Use a public HTTPS GitHub repository.",
+        },
         { status: 403 }
       )
     }
@@ -157,9 +233,17 @@ export async function POST(req: NextRequest) {
       )
     }
     if (treeRes.status === 403 || treeRes.status === 429) {
+      const rateRemaining = treeRes.headers.get("x-ratelimit-remaining")
+      const ghMsg = await readGitHubErrorMessage(treeRes)
+      if (treeRes.status === 429 || rateRemaining === "0" || /rate limit/i.test(ghMsg)) {
+        return NextResponse.json(
+          { error: "GitHub API rate limit exceeded. Please wait a moment and try again." },
+          { status: 429 }
+        )
+      }
       return NextResponse.json(
-        { error: "GitHub API rate limit exceeded. Please wait a moment and try again." },
-        { status: 429 }
+        { error: "GitHub denied access while reading the repository file tree." },
+        { status: 403 }
       )
     }
     if (!treeRes.ok) {
@@ -322,18 +406,37 @@ export async function POST(req: NextRequest) {
         actor: user.displayName,
         action: "imported files",
         task_id: "files",
-        note: `Imported ${importedCount} files from ${parsedRepo.owner}/${parsedRepo.repo}@${targetBranch}`.slice(0, 500),
+        note: `Imported ${importedCount} files from ${parsedRepo.owner}/${parsedRepo.repo}@${targetBranch}`.slice(
+          0,
+          500
+        ),
       },
       serverTimestampFields: ["createdAt"],
     })
 
-    await fsCommit(writes, user.idToken)
+    try {
+      for (let i = 0; i < writes.length; i += COMMIT_BATCH_SIZE) {
+        await fsCommit(writes.slice(i, i + COMMIT_BATCH_SIZE), user.idToken)
+      }
+    } catch (err) {
+      if (isPermissionDeniedError(err)) {
+        return NextResponse.json(
+          {
+            error: `Permission denied while saving imported files to rooms/${roomCode}/files. Confirm you are an approved room member and Firestore rules are published on the database.`,
+          },
+          { status: 403 }
+        )
+      }
+      throw err
+    }
+
+    const newFilesAdded = writes.filter((w) => w.type === "create" && w.path.includes("/files/")).length
 
     return NextResponse.json({
       ok: true,
       importedCount,
       skippedCount,
-      totalFiles: Math.min(MAX_ROOM_FILES, existingByPath.size + importedCount),
+      totalFiles: Math.min(MAX_ROOM_FILES, existingByPath.size + newFilesAdded),
       branch: targetBranch,
       repo: `${parsedRepo.owner}/${parsedRepo.repo}`,
     })
@@ -352,9 +455,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: error.message }, { status: error.status })
     }
     const message = error instanceof Error ? error.message : "Failed to import from Git"
-    const lower = message.toLowerCase()
-    const status =
-      lower.includes("permission") || lower.includes("permission_denied") ? 403 : 500
+    const status = isPermissionDeniedError(error) ? 403 : 500
     return NextResponse.json({ error: message }, { status })
   }
 }

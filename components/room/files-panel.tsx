@@ -712,7 +712,7 @@ export default function FilesPanel({
                   type="url"
                   value={importRepoUrl}
                   onChange={(e) => setImportRepoUrl(e.target.value)}
-                  placeholder="https://github.com/owner/repository"
+                  placeholder="https://github.com/Osint-eng/cohort-ai"
                   required
                 />
               </div>
@@ -807,7 +807,7 @@ export default function FilesPanel({
                   type="url"
                   value={pushRepoUrl}
                   onChange={(e) => setPushRepoUrl(e.target.value)}
-                  placeholder="https://github.com/owner/repository"
+                  placeholder="https://github.com/Osint-eng/cohort-ai"
                   required
                 />
               </div>

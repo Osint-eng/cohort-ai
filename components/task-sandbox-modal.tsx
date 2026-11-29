@@ -1,19 +1,31 @@
 "use client"
 
-import { useEffect, useMemo, useState } from "react"
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from "react"
 import type { User } from "firebase/auth"
 import {
   Check,
-  Code2,
+  ChevronDown,
   Copy,
   Download,
   ExternalLink,
+  FileCode2,
+  Files,
+  FileText,
+  FolderOpen,
+  Info,
   LoaderCircle,
+  PanelRight,
   Play,
   RotateCcw,
-  RotateCw,
   Sparkles,
   X,
+  Zap,
 } from "lucide-react"
 import {
   generateTaskSandboxWithCohort,
@@ -22,13 +34,57 @@ import {
 } from "@/lib/api"
 import {
   buildCodeSandboxParameters,
+  buildStackBlitzProject,
   buildStarterFilesForTask,
   compilePreviewSrcDoc,
+  getLanguageLabelForFile,
   getTaskSandboxMeta,
+  isPythonRelatedTask,
   type SandboxFiles,
   type SandboxTemplateMode,
 } from "@/lib/task-sandbox"
 import "@/app/styles/sandbox.css"
+
+const VALID_TEMPLATE_MODES = new Set<SandboxTemplateMode>([
+  "react",
+  "vanilla",
+  "backend",
+  "design",
+  "research",
+])
+
+function isValidTemplateMode(value: unknown): value is SandboxTemplateMode {
+  return typeof value === "string" && VALID_TEMPLATE_MODES.has(value as SandboxTemplateMode)
+}
+
+function getFileExtensionTag(fileName: string): string {
+  const lower = fileName.toLowerCase()
+  if (lower.endsWith(".jsx")) return "JSX"
+  if (lower.endsWith(".tsx")) return "TSX"
+  if (lower.endsWith(".ts")) return "TS"
+  if (lower.endsWith(".js") || lower.endsWith(".mjs")) return "JS"
+  if (lower.endsWith(".css")) return "CSS"
+  if (lower.endsWith(".html")) return "HTML"
+  if (lower.endsWith(".json")) return "JSON"
+  if (lower.endsWith(".md")) return "MD"
+  if (lower.endsWith(".py")) return "PY"
+  return "TXT"
+}
+
+function getTemplateStatusLabel(mode: SandboxTemplateMode): string {
+  switch (mode) {
+    case "react":
+      return "React (Vite)"
+    case "vanilla":
+      return "HTML / CSS / JS"
+    case "backend":
+      return "Node.js"
+    case "design":
+      return "Design Spec"
+    case "research":
+      return "Markdown Brief"
+  }
+}
 
 function renderBriefPreviewLines(markdown: string) {
   return markdown.split("\n").map((line, idx) => {
@@ -108,8 +164,10 @@ export default function TaskSandboxModal({
       try {
         const raw = sessionStorage.getItem(storageKey)
         if (raw) {
-          const parsed = JSON.parse(raw) as { templateMode?: SandboxTemplateMode }
-          if (parsed.templateMode) return parsed.templateMode
+          const parsed = JSON.parse(raw) as { templateMode?: unknown }
+          if (isValidTemplateMode(parsed.templateMode)) {
+            return parsed.templateMode
+          }
         }
       } catch {
         // Ignore invalid draft cache
@@ -118,6 +176,12 @@ export default function TaskSandboxModal({
     return meta.defaultTemplate
   })
 
+  const starterSnapshot = useMemo(
+    () =>
+      buildStarterFilesForTask(task, roomTitle, projectSummary, templateMode).files,
+    [task, roomTitle, projectSummary, templateMode]
+  )
+
   const [files, setFiles] = useState<SandboxFiles>(() => {
     if (typeof window !== "undefined") {
       try {
@@ -125,7 +189,7 @@ export default function TaskSandboxModal({
         if (raw) {
           const parsed = JSON.parse(raw) as {
             files?: SandboxFiles
-            templateMode?: SandboxTemplateMode
+            templateMode?: unknown
           }
           if (parsed.files && Object.keys(parsed.files).length > 0) {
             return parsed.files
@@ -145,14 +209,32 @@ export default function TaskSandboxModal({
 
   const fileNames = useMemo(() => Object.keys(files), [files])
   const [activeFile, setActiveFile] = useState<string>(() => fileNames[0] || "")
+  const [openTabs, setOpenTabs] = useState<string[]>(() =>
+    fileNames.slice(0, 3)
+  )
+  const [showExplorer, setShowExplorer] = useState(true)
+  const [showPreviewPane, setShowPreviewPane] = useState(true)
   const [debouncedFiles, setDebouncedFiles] = useState<SandboxFiles>(files)
   const [previewNonce, setPreviewNonce] = useState(0)
   const [generatingAi, setGeneratingAi] = useState(false)
+  const [cursorPos, setCursorPos] = useState<{ line: number; col: number }>({
+    line: 1,
+    col: 1,
+  })
+
+  const editorRef = useRef<HTMLTextAreaElement | null>(null)
+  const gutterRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
     if (!fileNames.includes(activeFile)) {
-      setActiveFile(fileNames[0] || "")
+      const next = fileNames[0] || ""
+      setActiveFile(next)
     }
+    setOpenTabs((prev) => {
+      const valid = prev.filter((name) => fileNames.includes(name))
+      if (valid.length > 0) return valid
+      return fileNames.slice(0, 3)
+    })
   }, [fileNames, activeFile])
 
   useEffect(() => {
@@ -185,29 +267,113 @@ export default function TaskSandboxModal({
     templateMode === "vanilla" ||
     templateMode === "design"
 
+  const isRunnableTemplate =
+    isPreviewable || templateMode === "backend" || meta.supportsCodeSandbox
+
+  const isPythonTask = useMemo(
+    () => isPythonRelatedTask(task, files),
+    [task, files]
+  )
+
   const previewResult = useMemo(() => {
     if (!isPreviewable) return { html: "", compileError: null }
     return compilePreviewSrcDoc(debouncedFiles, templateMode)
   }, [debouncedFiles, templateMode, isPreviewable])
 
   const codeSandboxParams = useMemo(() => {
-    if (!meta.supportsCodeSandbox) return ""
-    return buildCodeSandboxParameters(files)
-  }, [files, meta.supportsCodeSandbox])
+    if (!isRunnableTemplate) return ""
+    return buildCodeSandboxParameters(files, templateMode)
+  }, [files, templateMode, isRunnableTemplate])
+
+  const stackBlitzProject = useMemo(() => {
+    if (!isRunnableTemplate) return null
+    return buildStackBlitzProject(files, templateMode, task, roomTitle)
+  }, [files, templateMode, task, roomTitle, isRunnableTemplate])
+
+  const activeContent = files[activeFile] || ""
+  const lineCount = useMemo(
+    () => Math.max(1, activeContent.split("\n").length),
+    [activeContent]
+  )
+
+  const openFileTab = (fileName: string) => {
+    setActiveFile(fileName)
+    setCursorPos({ line: 1, col: 1 })
+    setOpenTabs((prev) => (prev.includes(fileName) ? prev : [...prev, fileName]))
+  }
+
+  const closeFileTab = (fileName: string) => {
+    if (openTabs.length <= 1) return
+    const nextTabs = openTabs.filter((t) => t !== fileName)
+    setOpenTabs(nextTabs)
+    if (activeFile === fileName) {
+      setActiveFile(nextTabs[nextTabs.length - 1] || fileNames[0] || "")
+      setCursorPos({ line: 1, col: 1 })
+    }
+  }
+
+  const updateCursorPos = (target: HTMLTextAreaElement) => {
+    const start = target.selectionStart ?? 0
+    const before = target.value.slice(0, start)
+    const lines = before.split("\n")
+    setCursorPos({
+      line: lines.length,
+      col: (lines[lines.length - 1]?.length ?? 0) + 1,
+    })
+  }
+
+  const handleRunPreview = () => {
+    setDebouncedFiles(files)
+    setShowPreviewPane(true)
+    setPreviewNonce((n) => n + 1)
+  }
+
+  const handleEditorKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+    if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && isPreviewable) {
+      event.preventDefault()
+      handleRunPreview()
+      return
+    }
+    if (event.key === "Tab") {
+      event.preventDefault()
+      const el = event.currentTarget
+      const start = el.selectionStart
+      const end = el.selectionEnd
+      const value = el.value
+      const nextValue = value.slice(0, start) + "  " + value.slice(end)
+      setFiles((prev) => ({ ...prev, [activeFile]: nextValue }))
+      window.requestAnimationFrame(() => {
+        if (editorRef.current) {
+          editorRef.current.selectionStart = start + 2
+          editorRef.current.selectionEnd = start + 2
+          updateCursorPos(editorRef.current)
+        }
+      })
+    }
+  }
 
   const handleSwitchTemplate = (nextMode: SandboxTemplateMode) => {
     if (nextMode === templateMode) return
     const built = buildStarterFilesForTask(task, roomTitle, projectSummary, nextMode)
+    const nextNames = Object.keys(built.files)
     setTemplateMode(built.templateMode)
     setFiles(built.files)
-    setActiveFile(Object.keys(built.files)[0] || "")
+    setDebouncedFiles(built.files)
+    setActiveFile(nextNames[0] || "")
+    setOpenTabs(nextNames.slice(0, 3))
+    setShowPreviewPane(true)
+    setCursorPos({ line: 1, col: 1 })
     setPreviewNonce((n) => n + 1)
   }
 
   const handleResetStarter = () => {
     const built = buildStarterFilesForTask(task, roomTitle, projectSummary, templateMode)
+    const nextNames = Object.keys(built.files)
     setFiles(built.files)
-    setActiveFile(Object.keys(built.files)[0] || "")
+    setDebouncedFiles(built.files)
+    setActiveFile(nextNames[0] || "")
+    setOpenTabs(nextNames.slice(0, 3))
+    setCursorPos({ line: 1, col: 1 })
     setPreviewNonce((n) => n + 1)
     onToast("Starter template reset")
   }
@@ -222,9 +388,14 @@ export default function TaskSandboxModal({
         task.id,
         templateMode
       )
+      const nextNames = Object.keys(generated.files)
       setTemplateMode(generated.templateMode)
       setFiles(generated.files)
-      setActiveFile(Object.keys(generated.files)[0] || "")
+      setDebouncedFiles(generated.files)
+      setActiveFile(nextNames[0] || "")
+      setOpenTabs(nextNames.slice(0, 3))
+      setShowPreviewPane(true)
+      setCursorPos({ line: 1, col: 1 })
       setPreviewNonce((n) => n + 1)
       onToast("@cohort generated a custom starter for " + task.id)
     } catch (cause) {
@@ -260,6 +431,15 @@ export default function TaskSandboxModal({
     link.remove()
     URL.revokeObjectURL(url)
     onToast("Starter brief downloaded")
+  }
+
+  const handleOpenBriefTab = () => {
+    const briefFile = files["RESEARCH_BRIEF.md"]
+      ? "RESEARCH_BRIEF.md"
+      : files["TASK_BRIEF.md"]
+        ? "TASK_BRIEF.md"
+        : fileNames[0]
+    if (briefFile) openFileTab(briefFile)
   }
 
   const parsedSchema = useMemo(() => {
@@ -355,7 +535,7 @@ export default function TaskSandboxModal({
                   className={templateMode === "react" ? "active" : ""}
                   onClick={() => handleSwitchTemplate("react")}
                 >
-                  React JSX
+                  React (Vite)
                 </button>
                 <button
                   type="button"
@@ -385,6 +565,17 @@ export default function TaskSandboxModal({
                 </>
               )}
             </button>
+
+            {isPreviewable && (
+              <button
+                type="button"
+                className="sandbox-run-btn"
+                onClick={handleRunPreview}
+              >
+                <Play size={12} />
+                Run Preview
+              </button>
+            )}
           </div>
 
           <div className="sandbox-toolbar-right">
@@ -412,7 +603,7 @@ export default function TaskSandboxModal({
               <Download size={13} />
               Brief
             </button>
-            {meta.supportsCodeSandbox && codeSandboxParams && (
+            {isRunnableTemplate && codeSandboxParams && (
               <form
                 action="https://codesandbox.io/api/v1/sandboxes/define"
                 method="POST"
@@ -420,42 +611,238 @@ export default function TaskSandboxModal({
                 className="codesandbox-form"
               >
                 <input type="hidden" name="parameters" value={codeSandboxParams} />
-                <button type="submit" className="sandbox-csb-btn">
+                <button
+                  type="submit"
+                  className="sandbox-csb-btn"
+                  title={
+                    templateMode === "react"
+                      ? "Open React/Vite project in CodeSandbox to install npm packages"
+                      : templateMode === "backend"
+                        ? "Open Node.js project in CodeSandbox to install npm packages"
+                        : "Open project in CodeSandbox"
+                  }
+                >
                   <ExternalLink size={13} />
                   Open in CodeSandbox
+                </button>
+              </form>
+            )}
+            {isRunnableTemplate && stackBlitzProject && (
+              <form
+                action="https://stackblitz.com/run"
+                method="POST"
+                target="_blank"
+                className="codesandbox-form"
+              >
+                <input type="hidden" name="project[title]" value={stackBlitzProject.title} />
+                <input
+                  type="hidden"
+                  name="project[description]"
+                  value={stackBlitzProject.description}
+                />
+                <input type="hidden" name="project[template]" value={stackBlitzProject.template} />
+                {Object.entries(stackBlitzProject.files).map(([filePath, content]) => (
+                  <input
+                    key={filePath}
+                    type="hidden"
+                    name={`project[files][${filePath}]`}
+                    value={content}
+                  />
+                ))}
+                <button
+                  type="submit"
+                  className="sandbox-sb-btn"
+                  title="Open project in StackBlitz WebContainer"
+                >
+                  <Zap size={13} />
+                  Open in StackBlitz
                 </button>
               </form>
             )}
           </div>
         </div>
 
-        <div className="sandbox-split">
-          <div className="sandbox-editor-pane">
-            <div className="sandbox-file-tabs" role="tablist" aria-label="Starter files">
-              {fileNames.map((fileName) => (
-                <button
-                  key={fileName}
-                  type="button"
-                  role="tab"
-                  aria-selected={activeFile === fileName}
-                  className={activeFile === fileName ? "active" : ""}
-                  onClick={() => setActiveFile(fileName)}
-                >
-                  <Code2 size={12} />
-                  <span>{fileName}</span>
-                </button>
-              ))}
+        <div className="sandbox-notice-stack">
+          <div className="sandbox-limit-notice" role="note">
+            <Info size={13} className="shrink-0" />
+            <span>
+              In-app preview cannot install npm packages or VS Code extensions.{" "}
+              {isRunnableTemplate
+                ? "Use Open in CodeSandbox or Open in StackBlitz for real npm dependency installs."
+                : "Download or copy the brief to continue locally."}
+            </span>
+          </div>
+          {isPythonTask && (
+            <div className="sandbox-python-notice" role="note">
+              <Info size={13} className="shrink-0" />
+              <span>
+                Run Python locally or in a full IDE; browser sandbox has limited extension support
+              </span>
             </div>
-            <textarea
-              className="sandbox-code-editor"
-              value={files[activeFile] || ""}
-              onChange={(event) => {
-                const nextValue = event.target.value
-                setFiles((prev) => ({ ...prev, [activeFile]: nextValue }))
-              }}
-              spellCheck={false}
-              aria-label={`Code editor for ${activeFile}`}
-            />
+          )}
+        </div>
+
+        <div
+          className={`sandbox-workbench ${!showExplorer ? "no-explorer" : ""} ${!showPreviewPane ? "no-preview" : ""}`}
+        >
+          <nav className="sandbox-activity-bar" aria-label="Workspace panels">
+            <button
+              type="button"
+              className={showExplorer ? "active" : ""}
+              aria-label="Toggle file explorer"
+              aria-pressed={showExplorer}
+              title="Explorer"
+              onClick={() => setShowExplorer((v) => !v)}
+            >
+              <Files size={16} />
+            </button>
+            <button
+              type="button"
+              className={showPreviewPane ? "active" : ""}
+              aria-label="Toggle preview pane"
+              aria-pressed={showPreviewPane}
+              title={isPreviewable ? "Live Preview" : "Run Path & Brief"}
+              onClick={() => setShowPreviewPane((v) => !v)}
+            >
+              <PanelRight size={16} />
+            </button>
+            <button
+              type="button"
+              className={activeFile.endsWith(".md") ? "active" : ""}
+              aria-label="Open task brief"
+              title="Open Task Brief"
+              onClick={handleOpenBriefTab}
+            >
+              <FileText size={16} />
+            </button>
+          </nav>
+
+          {showExplorer && (
+            <aside className="sandbox-explorer" aria-label="Sandbox file explorer">
+              <div className="sandbox-explorer-title">EXPLORER</div>
+              <div className="sandbox-explorer-folder">
+                <ChevronDown size={13} />
+                <FolderOpen size={13} />
+                <span>cohort-{task.id}</span>
+              </div>
+              <div className="sandbox-explorer-list" role="list">
+                {fileNames.map((fileName) => {
+                  const isModified =
+                    starterSnapshot[fileName] !== undefined &&
+                    files[fileName] !== starterSnapshot[fileName]
+                  return (
+                    <button
+                      key={fileName}
+                      type="button"
+                      role="listitem"
+                      className={`sandbox-explorer-item ${
+                        activeFile === fileName ? "active" : ""
+                      }`}
+                      onClick={() => openFileTab(fileName)}
+                    >
+                      <span className="sandbox-file-ext">{getFileExtensionTag(fileName)}</span>
+                      <span className="sandbox-file-name">{fileName}</span>
+                      {isModified && (
+                        <span className="sandbox-file-dirty" aria-label="Modified">
+                          M
+                        </span>
+                      )}
+                    </button>
+                  )
+                })}
+              </div>
+            </aside>
+          )}
+
+          <div className="sandbox-editor-pane">
+            <div className="sandbox-editor-tabs" role="tablist" aria-label="Open editor tabs">
+              {openTabs.map((fileName) => {
+                const isModified =
+                  starterSnapshot[fileName] !== undefined &&
+                  files[fileName] !== starterSnapshot[fileName]
+                return (
+                  <div
+                    key={fileName}
+                    className={`sandbox-editor-tab ${
+                      activeFile === fileName ? "active" : ""
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeFile === fileName}
+                      className="sandbox-tab-trigger"
+                      onClick={() => openFileTab(fileName)}
+                    >
+                      <FileCode2 size={12} />
+                      <span>{fileName}</span>
+                      {isModified && <span className="sandbox-tab-dot" aria-hidden="true" />}
+                    </button>
+                    {openTabs.length > 1 && (
+                      <button
+                        type="button"
+                        className="sandbox-tab-close"
+                        aria-label={`Close ${fileName}`}
+                        onClick={() => closeFileTab(fileName)}
+                      >
+                        <X size={11} />
+                      </button>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+
+            <div className="sandbox-breadcrumb">
+              <span>cohort-{task.id}</span>
+              <span aria-hidden="true">›</span>
+              <strong>{activeFile}</strong>
+              <span className="sandbox-breadcrumb-meta">{lineCount} lines</span>
+            </div>
+
+            <div className="sandbox-editor-surface">
+              <div
+                ref={gutterRef}
+                className="sandbox-line-gutter"
+                aria-hidden="true"
+              >
+                {Array.from({ length: lineCount }, (_, idx) => {
+                  const ln = idx + 1
+                  return (
+                    <div
+                      key={ln}
+                      className={`sandbox-line-num ${
+                        cursorPos.line === ln ? "active" : ""
+                      }`}
+                    >
+                      {ln}
+                    </div>
+                  )
+                })}
+              </div>
+              <textarea
+                ref={editorRef}
+                className="sandbox-code-editor"
+                value={activeContent}
+                onChange={(event) => {
+                  const nextValue = event.target.value
+                  setFiles((prev) => ({ ...prev, [activeFile]: nextValue }))
+                  updateCursorPos(event.target)
+                }}
+                onClick={(event) => updateCursorPos(event.currentTarget)}
+                onKeyUp={(event) => updateCursorPos(event.currentTarget)}
+                onSelect={(event) => updateCursorPos(event.currentTarget)}
+                onKeyDown={handleEditorKeyDown}
+                onScroll={(event) => {
+                  if (gutterRef.current) {
+                    gutterRef.current.scrollTop = event.currentTarget.scrollTop
+                  }
+                }}
+                spellCheck={false}
+                aria-label={`Code editor for ${activeFile}`}
+              />
+            </div>
+
             {previewResult.compileError && (
               <div className="sandbox-compile-error" role="alert">
                 {previewResult.compileError}
@@ -463,23 +850,26 @@ export default function TaskSandboxModal({
             )}
           </div>
 
-          <div className="sandbox-preview-pane">
+          <div
+            className={`sandbox-preview-pane ${!showPreviewPane ? "desktop-hidden" : ""}`}
+            aria-label="Sandbox preview"
+          >
             <div className="sandbox-preview-head">
               <span>
                 {isPreviewable
                   ? "Live Preview"
                   : templateMode === "backend"
-                    ? "API Contract & Test Surface"
-                    : "Brief & Deliverable Preview"}
+                    ? "API Contract & Run Path"
+                    : "Brief & Deliverable Path"}
               </span>
               {isPreviewable && (
                 <button
                   type="button"
-                  className="sandbox-refresh-btn"
-                  onClick={() => setPreviewNonce((n) => n + 1)}
+                  className="sandbox-run-btn"
+                  onClick={handleRunPreview}
                 >
-                  <RotateCw size={12} />
-                  Reload
+                  <Play size={12} />
+                  Run Preview
                 </button>
               )}
             </div>
@@ -494,14 +884,24 @@ export default function TaskSandboxModal({
               />
             ) : templateMode === "backend" ? (
               <div className="sandbox-non-ui-preview">
+                <div className="sb-no-preview-note" role="note">
+                  <Info size={14} className="shrink-0" />
+                  <span>
+                    Live preview isn’t available for backend tasks in the browser. Click{" "}
+                    <strong>Open in CodeSandbox</strong> or <strong>Open in StackBlitz</strong>{" "}
+                    to run this Node.js starter with npm dependencies, or test locally using the
+                    endpoint and <code>curl</code> command below.
+                  </span>
+                </div>
                 <div className="sb-api-card">
                   <div className="sb-api-line">
                     <span className="sb-method">{parsedSchema?.method || "POST"}</span>
                     <code>{parsedSchema?.endpoint || `/api/${task.id}`}</code>
                   </div>
                   <p className="sb-api-note">
-                    Use this handler scaffold in your Next.js API routes, or click{" "}
-                    <strong>Open in CodeSandbox</strong> above to run and test it in a Node sandbox.
+                    Run path: use <strong>Open in CodeSandbox</strong> or{" "}
+                    <strong>Open in StackBlitz</strong> to boot <code>index.js</code>, or copy{" "}
+                    <code>handler.ts</code> into your Next.js API routes.
                   </p>
                   <pre className="sb-curl-block">
                     {`curl -X ${parsedSchema?.method || "POST"} http://localhost:3000${parsedSchema?.endpoint || `/api/${task.id}`} \\\n  -H "Content-Type: application/json" \\\n  -d '${JSON.stringify(parsedSchema?.requestExample || { input: "test" })}'`}
@@ -513,6 +913,21 @@ export default function TaskSandboxModal({
               </div>
             ) : (
               <div className="sandbox-non-ui-preview">
+                <div className="sb-no-preview-note" role="note">
+                  <Info size={14} className="shrink-0" />
+                  <span>
+                    Live preview isn’t available for research and brief tasks. Use the rendered
+                    brief below, <strong>Brief</strong> (download), or <strong>Copy file</strong>
+                    {isRunnableTemplate ? (
+                      <>
+                        {" "}
+                        (or <strong>Open in CodeSandbox</strong> /{" "}
+                        <strong>Open in StackBlitz</strong> for JS/Node starters)
+                      </>
+                    ) : null}{" "}
+                    as your run path.
+                  </span>
+                </div>
                 <div className="sb-brief-card">
                   {renderBriefPreviewLines(
                     files[activeFile]?.endsWith(".md")
@@ -525,10 +940,20 @@ export default function TaskSandboxModal({
           </div>
         </div>
 
-        <footer className="sandbox-footer">
-          <span>
-            The Kanban board remains your team’s source of truth — edits here stay local to this preview surface until you update status or paste results in chat.
-          </span>
+        <footer className="sandbox-statusbar">
+          <div className="sandbox-statusbar-left">
+            <span className="sandbox-status-accent">{getTemplateStatusLabel(templateMode)}</span>
+            <span>{fileNames.length} files</span>
+            <span>Board: {task.status.replace("_", " ")}</span>
+          </div>
+          <div className="sandbox-statusbar-right">
+            <span>
+              Ln {cursorPos.line}, Col {cursorPos.col}
+            </span>
+            <span>Spaces: 2</span>
+            <span>UTF-8</span>
+            <span>{getLanguageLabelForFile(activeFile)}</span>
+          </div>
         </footer>
       </section>
     </div>

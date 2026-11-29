@@ -160,4 +160,85 @@ describe("POST /api/cohort/git/import", () => {
     expect(writes).toHaveLength(2) // 1 file write + 1 activity log
     expect(writes[0].data.path).toBe("README.md")
   })
+
+  it("supports https://github.com/Osint-eng/cohort-ai and chunks commits to avoid rule lookup limits", async () => {
+    const treeEntries = Array.from({ length: 12 }, (_, i) => ({
+      path: `src/file${i}.ts`,
+      type: "blob",
+      sha: `sha_${i}`,
+      size: 20,
+    }))
+
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input.toString()
+      if (url.endsWith("/repos/Osint-eng/cohort-ai")) {
+        return Response.json({ private: false, default_branch: "main" })
+      }
+      if (url.includes("/git/trees/main")) {
+        return Response.json({ tree: treeEntries })
+      }
+      if (url.includes("/git/blobs/sha_")) {
+        return Response.json({
+          encoding: "base64",
+          content: Buffer.from("export const ok = true\n", "utf8").toString("base64"),
+        })
+      }
+      return new Response("Unexpected fetch", { status: 500 })
+    })
+    globalThis.fetch = fetchMock as unknown as typeof fetch
+
+    const res = await POST(
+      makeRequest({ roomCode: "ROOM1234", repoUrl: "https://github.com/Osint-eng/cohort-ai" })
+    )
+    const body = await res.json()
+
+    expect(res.status).toBe(200)
+    expect(body).toEqual({
+      ok: true,
+      importedCount: 12,
+      skippedCount: 0,
+      totalFiles: 12,
+      branch: "main",
+      repo: "Osint-eng/cohort-ai",
+    })
+    expect(mocks.fsCommit).toHaveBeenCalledTimes(2)
+  })
+
+  it("surfaces explicit 403 message when Firestore LIST rooms/{code}/files fails", async () => {
+    mocks.fsListCollection.mockRejectedValueOnce(
+      new Error("Firestore LIST rooms/ROOM1234/files failed (403): PERMISSION_DENIED")
+    )
+
+    const res = await POST(
+      makeRequest({ roomCode: "ROOM1234", repoUrl: "https://github.com/Osint-eng/cohort-ai" })
+    )
+    const body = await res.json()
+    expect(res.status).toBe(403)
+    expect(body.error).toMatch(/rooms\/ROOM1234\/files/i)
+  })
+
+  it("distinguishes GitHub 403 rate limit (429) from private/forbidden access (403)", async () => {
+    globalThis.fetch = vi.fn().mockResolvedValueOnce(
+      new Response(JSON.stringify({ message: "Repository access blocked" }), {
+        status: 403,
+        headers: { "x-ratelimit-remaining": "50" },
+      })
+    )
+    const forbiddenRes = await POST(
+      makeRequest({ roomCode: "ROOM1234", repoUrl: "https://github.com/org/private-repo" })
+    )
+    expect(forbiddenRes.status).toBe(403)
+
+    globalThis.fetch = vi.fn().mockResolvedValueOnce(
+      new Response(JSON.stringify({ message: "API rate limit exceeded" }), {
+        status: 403,
+        headers: { "x-ratelimit-remaining": "0" },
+      })
+    )
+    const rateRes = await POST(
+      makeRequest({ roomCode: "ROOM1234", repoUrl: "https://github.com/Osint-eng/cohort-ai" })
+    )
+    expect(rateRes.status).toBe(429)
+  })
 })
+

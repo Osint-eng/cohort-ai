@@ -54,7 +54,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json(
         {
           error:
-            "Enter a valid HTTPS GitHub repository URL (for example, https://github.com/owner/repo).",
+            "Enter a valid HTTPS GitHub repository URL (for example, https://github.com/Osint-eng/cohort-ai).",
         },
         { status: 400 }
       )
