@@ -6,6 +6,7 @@ import {
   buildStarterFilesForTask,
   compilePreviewSrcDoc,
   getLanguageLabelForFile,
+  getMonacoLanguageForFile,
   getTaskSandboxMeta,
   isPythonRelatedTask,
 } from "./task-sandbox"
@@ -154,7 +155,7 @@ describe("buildStackBlitzProject", () => {
   })
 })
 
-describe("isPythonRelatedTask & getLanguageLabelForFile", () => {
+describe("isPythonRelatedTask & language helpers", () => {
   it("detects Python tasks without false positives on React/Node tasks", () => {
     expect(isPythonRelatedTask({ title: "Build FastAPI scraper in Python" })).toBe(true)
     expect(isPythonRelatedTask({ title: "Train model", description: "Use pandas and pytest" })).toBe(true)
@@ -162,6 +163,19 @@ describe("isPythonRelatedTask & getLanguageLabelForFile", () => {
     expect(isPythonRelatedTask({ title: "Build responsive React navbar" })).toBe(false)
     expect(getLanguageLabelForFile("src/App.jsx")).toBe("JavaScript JSX")
     expect(getLanguageLabelForFile("handler.ts")).toBe("TypeScript")
+  })
+
+  it("maps sandbox filenames to Monaco editor language IDs", () => {
+    expect(getMonacoLanguageForFile("src/App.jsx")).toBe("javascript")
+    expect(getMonacoLanguageForFile("index.js")).toBe("javascript")
+    expect(getMonacoLanguageForFile("handler.ts")).toBe("typescript")
+    expect(getMonacoLanguageForFile("App.tsx")).toBe("typescript")
+    expect(getMonacoLanguageForFile("src/styles.css")).toBe("css")
+    expect(getMonacoLanguageForFile("index.html")).toBe("html")
+    expect(getMonacoLanguageForFile("package.json")).toBe("json")
+    expect(getMonacoLanguageForFile("TASK_BRIEF.md")).toBe("markdown")
+    expect(getMonacoLanguageForFile("worker.py")).toBe("python")
+    expect(getMonacoLanguageForFile(".env.example")).toBe("plaintext")
   })
 })
 

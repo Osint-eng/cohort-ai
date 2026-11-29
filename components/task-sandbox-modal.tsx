@@ -3,11 +3,10 @@
 import {
   useEffect,
   useMemo,
-  useRef,
   useState,
-  type KeyboardEvent as ReactKeyboardEvent,
 } from "react"
 import type { User } from "firebase/auth"
+import SandboxMonacoEditor from "@/components/sandbox-monaco-editor"
 import {
   Check,
   ChevronDown,
@@ -222,9 +221,6 @@ export default function TaskSandboxModal({
     col: 1,
   })
 
-  const editorRef = useRef<HTMLTextAreaElement | null>(null)
-  const gutterRef = useRef<HTMLDivElement | null>(null)
-
   useEffect(() => {
     if (!fileNames.includes(activeFile)) {
       const next = fileNames[0] || ""
@@ -312,44 +308,10 @@ export default function TaskSandboxModal({
     }
   }
 
-  const updateCursorPos = (target: HTMLTextAreaElement) => {
-    const start = target.selectionStart ?? 0
-    const before = target.value.slice(0, start)
-    const lines = before.split("\n")
-    setCursorPos({
-      line: lines.length,
-      col: (lines[lines.length - 1]?.length ?? 0) + 1,
-    })
-  }
-
   const handleRunPreview = () => {
     setDebouncedFiles(files)
     setShowPreviewPane(true)
     setPreviewNonce((n) => n + 1)
-  }
-
-  const handleEditorKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
-    if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && isPreviewable) {
-      event.preventDefault()
-      handleRunPreview()
-      return
-    }
-    if (event.key === "Tab") {
-      event.preventDefault()
-      const el = event.currentTarget
-      const start = el.selectionStart
-      const end = el.selectionEnd
-      const value = el.value
-      const nextValue = value.slice(0, start) + "  " + value.slice(end)
-      setFiles((prev) => ({ ...prev, [activeFile]: nextValue }))
-      window.requestAnimationFrame(() => {
-        if (editorRef.current) {
-          editorRef.current.selectionStart = start + 2
-          editorRef.current.selectionEnd = start + 2
-          updateCursorPos(editorRef.current)
-        }
-      })
-    }
   }
 
   const handleSwitchTemplate = (nextMode: SandboxTemplateMode) => {
@@ -801,45 +763,15 @@ export default function TaskSandboxModal({
             </div>
 
             <div className="sandbox-editor-surface">
-              <div
-                ref={gutterRef}
-                className="sandbox-line-gutter"
-                aria-hidden="true"
-              >
-                {Array.from({ length: lineCount }, (_, idx) => {
-                  const ln = idx + 1
-                  return (
-                    <div
-                      key={ln}
-                      className={`sandbox-line-num ${
-                        cursorPos.line === ln ? "active" : ""
-                      }`}
-                    >
-                      {ln}
-                    </div>
-                  )
-                })}
-              </div>
-              <textarea
-                ref={editorRef}
-                className="sandbox-code-editor"
+              <SandboxMonacoEditor
+                filePath={activeFile}
                 value={activeContent}
-                onChange={(event) => {
-                  const nextValue = event.target.value
+                onChange={(nextValue) => {
                   setFiles((prev) => ({ ...prev, [activeFile]: nextValue }))
-                  updateCursorPos(event.target)
                 }}
-                onClick={(event) => updateCursorPos(event.currentTarget)}
-                onKeyUp={(event) => updateCursorPos(event.currentTarget)}
-                onSelect={(event) => updateCursorPos(event.currentTarget)}
-                onKeyDown={handleEditorKeyDown}
-                onScroll={(event) => {
-                  if (gutterRef.current) {
-                    gutterRef.current.scrollTop = event.currentTarget.scrollTop
-                  }
-                }}
-                spellCheck={false}
-                aria-label={`Code editor for ${activeFile}`}
+                onCursorChange={setCursorPos}
+                onRunShortcut={isPreviewable ? handleRunPreview : undefined}
+                ariaLabel={`Code editor for ${activeFile}`}
               />
             </div>
 

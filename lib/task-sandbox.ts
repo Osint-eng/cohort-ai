@@ -79,6 +79,20 @@ export function getLanguageLabelForFile(filePath: string): string {
   return "Plain Text"
 }
 
+export function getMonacoLanguageForFile(filePath: string): string {
+  const lower = filePath.toLowerCase()
+  if (lower.endsWith(".tsx") || lower.endsWith(".ts")) return "typescript"
+  if (lower.endsWith(".jsx") || lower.endsWith(".js") || lower.endsWith(".mjs")) {
+    return "javascript"
+  }
+  if (lower.endsWith(".css")) return "css"
+  if (lower.endsWith(".html")) return "html"
+  if (lower.endsWith(".json")) return "json"
+  if (lower.endsWith(".md")) return "markdown"
+  if (lower.endsWith(".py")) return "python"
+  return "plaintext"
+}
+
 const VALID_TASK_TYPES = new Set<TaskType>([
   "frontend",
   "backend",
